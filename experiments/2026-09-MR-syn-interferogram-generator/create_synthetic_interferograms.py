@@ -48,6 +48,11 @@ def create_sample_params(rng):
         temporal_baseline_days=float(rng.choice([6, 12, 24, 48])),
         snow_fraction=rng.uniform(0.0, 0.2),
         rupture_length_km="auto",
+
+        # Replace rupture_length_km="auto", with the below two lines if some interferograms should have rupture and others not.
+        #shallow_and_large = source["Mw"] >= 6.0 and source["depth_km"] <= 10
+        #decorrelation["rupture_length_km"] = "auto" if shallow_and_large else 0.0
+        
     )
     
     return source, decorrelation
