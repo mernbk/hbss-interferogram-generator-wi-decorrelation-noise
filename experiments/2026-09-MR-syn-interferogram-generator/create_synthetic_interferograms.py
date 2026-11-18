@@ -79,6 +79,18 @@ def save_interferogram(result, filepath):
         vegetation_weight=weights["vegetation"].astype(np.float32),
         snow_weight=weights["snow"].astype(np.float32),
         rupture_weight=weights["rupture"].astype(np.float32),
+        # Step-by-step noise (stacked in noise_order)
+        noise_order=np.array(result["noise_order"]),
+        noise_components=np.stack(
+            [result["noise_components"][n] for n in result["noise_order"]]
+        ).astype(np.float32),
+        isolated_signals=np.stack(
+            [result["isolated_signals"][n] for n in result["noise_order"]]
+        ).astype(np.float32),
+        cumulative_names=np.array(list(result["cumulative_signals"])),
+        cumulative_signals=np.stack(
+            list(result["cumulative_signals"].values())
+        ).astype(np.float32),
         # Every parameter used, stored as a JSON string
         metadata=json.dumps(result["metadata"], default=to_json_safe),
     )
@@ -123,6 +135,7 @@ def main():
                 **source,
                 add_decorrelation=True,
                 decorrelation_params=decorrelation,
+                return_components=True,
                 seed=BASE_SEED + i,
             )
  

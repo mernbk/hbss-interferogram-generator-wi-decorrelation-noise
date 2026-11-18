@@ -20,6 +20,9 @@ from .noise import (
     generate_correlated_noise,
     generate_orbital_ramp,
     generate_decorrelation_noise,
+    simulate_decorrelation_phase,
+    combine_coherence_factors,
+    DECORRELATION_SOURCES,
 )
 
 __all__ = [
@@ -34,4 +37,7 @@ __all__ = [
     "generate_correlated_noise",
     "generate_orbital_ramp",
     "generate_decorrelation_noise",
+    "simulate_decorrelation_phase",
+    "combine_coherence_factors",
+    "DECORRELATION_SOURCES",
 ]

@@ -5,8 +5,10 @@ Generates synthetic InSAR data for a single earthquake event using
 the Davis (1986) point source model.
 """
 
+import inspect
+
 import numpy as np
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from ..constants import (
     DEFAULT_SHEAR_MODULUS_PA,
@@ -29,7 +31,98 @@ from ..insar import (
     generate_correlated_noise,
     generate_orbital_ramp,
     generate_decorrelation_noise,
+    simulate_decorrelation_phase,
+    combine_coherence_factors,
+    DECORRELATION_SOURCES,
 )
+
+#: Default order in which noise sources are added for ``return_components``.
+#: Sources that are switched off in a call are skipped.
+DEFAULT_NOISE_ORDER = (
+    "atmosphere", "orbital_ramp", "background", "rupture", "vegetation", "snow",
+)
+_ADDITIVE_SOURCES = ("atmosphere", "orbital_ramp")
+
+
+def _resolve_noise_order(
+    noise_order: Optional[Sequence[str]], enabled: List[str]
+) -> List[str]:
+    """Validate ``noise_order`` and drop sources that are switched off."""
+    if noise_order is None:
+        return [name for name in DEFAULT_NOISE_ORDER if name in enabled]
+    order = list(noise_order)
+    unknown = set(order) - set(DEFAULT_NOISE_ORDER)
+    if unknown:
+        raise ValueError(
+            f"Unknown noise source(s) {sorted(unknown)} in noise_order; "
+            f"valid names are {list(DEFAULT_NOISE_ORDER)}."
+        )
+    if len(set(order)) != len(order):
+        raise ValueError(f"noise_order {order} lists a source more than once.")
+    missing = [name for name in enabled if name not in order]
+    if missing:
+        raise ValueError(
+            f"noise_order is missing enabled source(s) {missing}; every enabled "
+            f"source must be listed so the last step equals phase_noisy."
+        )
+    return [name for name in order if name in enabled]
+
+
+def _build_noise_components(
+    phase_unwrapped: np.ndarray,
+    phase_wrapped: np.ndarray,
+    additive: Dict[str, np.ndarray],
+    coherence_factors: Optional[Dict[str, np.ndarray]],
+    decorr_seed: Optional[int],
+    n_looks: int,
+    order: List[str],
+    wrap: bool,
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """
+    Isolated and cumulative noise contributions for ``return_components``.
+
+    Additive sources (atmosphere, orbital ramp) are simply summed.
+    Decorrelation is not additive: sources combine through the coherence,
+    so each subset is re-simulated from its own coherence map using the
+    same random draws as the full simulation. Adding a source therefore
+    only changes pixels where that source acts, and the last cumulative
+    step is identical to ``phase_noisy``.
+    """
+    cache: Dict[frozenset, np.ndarray] = {}
+
+    def decorrelation_phase(sources):
+        key = frozenset(sources)
+        if key not in cache:
+            coherence = combine_coherence_factors(coherence_factors, sources)
+            cache[key] = simulate_decorrelation_phase(coherence, n_looks, decorr_seed)
+        return cache[key]
+
+    def finish(total):
+        return wrap_phase(total) if wrap else total
+
+    def signal_with(included):
+        # Add in the same fixed order as the main generator so the result
+        # matches phase_noisy exactly, whatever noise_order is.
+        total = phase_unwrapped.copy()
+        for name in _ADDITIVE_SOURCES:
+            if name in included:
+                total = total + additive[name]
+        decorr_sources = [n for n in DECORRELATION_SOURCES if n in included]
+        if decorr_sources:
+            total = total + decorrelation_phase(decorr_sources)
+        return finish(total)
+
+    noise = {}
+    for name in order:
+        noise[name] = additive[name] if name in additive else decorrelation_phase([name])
+
+    isolated = {name: signal_with([name]) for name in order}
+
+    cumulative = {"clean": phase_wrapped}
+    for i, name in enumerate(order):
+        cumulative[name] = signal_with(order[: i + 1])
+
+    return {"noise": noise, "isolated": isolated, "cumulative": cumulative}
 
 
 def _resolve_decorrelation_params(
@@ -147,6 +240,8 @@ def generate_synthetic_insar(
     decorrelation_params: Optional[Dict[str, Any]] = None,
     # Output options
     wrap: bool = True,
+    return_components: bool = False,
+    noise_order: Optional[Sequence[str]] = None,
     seed: Optional[int] = None,
 ) -> Dict:
     """
@@ -232,6 +327,19 @@ def generate_synthetic_insar(
 
     wrap : bool
         Whether to wrap phase to [-π, π]
+    return_components : bool
+        Also return each noise source's contribution on its own and the
+        signal after each noise source is added in turn (default: False).
+        See the ``noise_components``, ``isolated_signals`` and
+        ``cumulative_signals`` outputs.
+    noise_order : sequence of str, optional
+        Order in which noise sources are added for ``cumulative_signals``.
+        Names: 'atmosphere', 'orbital_ramp', 'background', 'rupture',
+        'vegetation', 'snow'. Sources that are switched off are skipped;
+        every enabled source must be listed. Default:
+        atmosphere, orbital_ramp, background, rupture, vegetation, snow.
+        The order only affects the intermediate steps: the final step
+        always equals ``phase_noisy``.
     seed : int, optional
         Random seed for reproducibility
 
@@ -248,6 +356,18 @@ def generate_synthetic_insar(
         - coherence: coherence map in [0, 1] (only if add_decorrelation)
         - decorrelation_weights: dict of per-source weight maps
           (vegetation, snow, rupture; only if add_decorrelation)
+        - noise_order: list of the enabled noise sources, in the order
+          they are added (only if return_components)
+        - noise_components: dict of each source's phase noise on its own
+          (rad). Atmosphere and orbital ramp are unwrapped; decorrelation
+          sources are wrapped to [-π, π]. A decorrelation source on its own
+          excludes the background coherence (only if return_components)
+        - isolated_signals: dict of the clean phase plus one source only,
+          e.g. ``isolated_signals["snow"]`` (only if return_components)
+        - cumulative_signals: dict starting with "clean", then the signal
+          after each source in ``noise_order`` is added on top of the
+          previous ones. The last entry equals phase_noisy
+          (only if return_components)
         - metadata: source and processing parameters
 
     Examples
@@ -348,6 +468,7 @@ def generate_synthetic_insar(
 
     # Initialize noisy phase
     phase_noisy = phase_unwrapped.copy()
+    additive_components: Dict[str, np.ndarray] = {}
 
     if add_noise:
         if noise_model == "correlated":
@@ -365,6 +486,7 @@ def generate_synthetic_insar(
             )
         noise_phase = displacement_to_phase(noise, wavelength_m)
         phase_noisy = phase_noisy + noise_phase
+        additive_components["atmosphere"] = noise_phase
 
         # Orbital ramp
         if add_orbital_ramp:
@@ -375,21 +497,31 @@ def generate_synthetic_insar(
             )
             ramp_phase = displacement_to_phase(ramp, wavelength_m)
             phase_noisy = phase_noisy + ramp_phase
+            additive_components["orbital_ramp"] = ramp_phase
 
     # Decorrelation noise (independent of add_noise)
     coherence = None
     decorrelation_weights = None
     decorr_kwargs = None
+    coherence_factors = None
+    decorr_seed = None
     if add_decorrelation:
         decorr_kwargs = _resolve_decorrelation_params(
             decorrelation_params, Mw, strike_deg, xcen_km, ycen_km,
             wavelength_m, grid_spacing_km,
         )
+        if seed is not None:
+            decorr_seed = seed + 400
+        elif return_components:
+            # The components re-run the decorrelation with the same draws,
+            # which needs a concrete seed even when the caller gave none.
+            decorr_seed = int(np.random.default_rng().integers(0, 2**31 - 1))
         decorr = generate_decorrelation_noise(
             (ny, nx),
-            seed=seed + 400 if seed is not None else None,
+            seed=decorr_seed,
             **decorr_kwargs,
         )
+        coherence_factors = decorr["coherence_factors"]
         phase_noisy = phase_noisy + decorr["phase_noise_rad"]
         coherence = decorr["coherence"]
         decorrelation_weights = {
@@ -401,6 +533,23 @@ def generate_synthetic_insar(
     # Wrap noisy phase
     if wrap:
         phase_noisy = wrap_phase(phase_noisy)
+
+    # Step-by-step noise contributions
+    components = None
+    order: Optional[List[str]] = None
+    if return_components:
+        enabled = list(additive_components)
+        if add_decorrelation:
+            enabled += list(DECORRELATION_SOURCES)
+        order = _resolve_noise_order(noise_order, enabled)
+        n_looks = (decorr_kwargs or {}).get(
+            "n_looks",
+            inspect.signature(generate_decorrelation_noise).parameters["n_looks"].default,
+        )
+        components = _build_noise_components(
+            phase_unwrapped, phase_wrapped, additive_components,
+            coherence_factors, decorr_seed, n_looks, order, wrap,
+        )
 
     # Package metadata
     metadata = {
@@ -433,6 +582,7 @@ def generate_synthetic_insar(
         # Decorrelation parameters
         "add_decorrelation": add_decorrelation,
         "decorrelation_params": _metadata_safe(decorr_kwargs),
+        "noise_order": order,
     }
 
     output = {
@@ -450,6 +600,11 @@ def generate_synthetic_insar(
     if add_decorrelation:
         output["coherence"] = coherence
         output["decorrelation_weights"] = decorrelation_weights
+    if components is not None:
+        output["noise_order"] = order
+        output["noise_components"] = components["noise"]
+        output["isolated_signals"] = components["isolated"]
+        output["cumulative_signals"] = components["cumulative"]
     return output
 
 

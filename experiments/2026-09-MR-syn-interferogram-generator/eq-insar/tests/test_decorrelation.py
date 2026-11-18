@@ -206,3 +206,126 @@ class TestBatchIntegration:
     def test_batch_without_decorrelation(self):
         batch = generate_training_batch(2, grid_size=32, seed=6, verbose=False)
         assert "coherence" not in batch_to_arrays(batch)
+
+from eq_insar.insar import (
+    simulate_decorrelation_phase,
+    combine_coherence_factors,
+    DECORRELATION_SOURCES,
+)
+ 
+ 
+def _wrapped_diff(a, b):
+    return np.abs(np.angle(np.exp(1j * (a - b))))
+ 
+ 
+class TestDecorrelationBuildingBlocks:
+ 
+    def test_factors_reproduce_coherence(self):
+        res = generate_decorrelation_noise((64, 64), vegetation_fraction=0.3,
+                                           snow_fraction=0.2, rupture_length_km=10,
+                                           seed=1)
+        assert np.array_equal(combine_coherence_factors(res["coherence_factors"]),
+                              res["coherence"])
+ 
+    def test_simulate_reproduces_phase(self):
+        res = generate_decorrelation_noise((64, 64), vegetation_fraction=0.3,
+                                           n_looks=6, seed=2)
+        phase = simulate_decorrelation_phase(res["coherence"], n_looks=6, seed=2)
+        assert np.array_equal(phase, res["phase_noise_rad"])
+ 
+    def test_empty_subset_is_noise_free(self):
+        res = generate_decorrelation_noise((32, 32), seed=3)
+        coh = combine_coherence_factors(res["coherence_factors"], [])
+        assert np.all(coh == 1.0)
+        assert np.allclose(simulate_decorrelation_phase(coh, seed=3), 0.0, atol=1e-12)
+ 
+    def test_unknown_source(self):
+        res = generate_decorrelation_noise((32, 32), seed=4)
+        with pytest.raises(ValueError):
+            combine_coherence_factors(res["coherence_factors"], ["fog"])
+ 
+ 
+class TestReturnComponents:
+ 
+    MASK = np.zeros((65, 65))
+    MASK[:, :30] = 1.0
+ 
+    def _run(self, **kw):
+        params = dict(Mw=6.5, strike_deg=40, grid_size=65, add_orbital_ramp=True,
+                      add_decorrelation=True, return_components=True,
+                      decorrelation_params=dict(vegetation_mask=self.MASK,
+                                                snow_fraction=0.2,
+                                                rupture_length_km=20),
+                      seed=7)
+        params.update(kw)
+        return generate_synthetic_insar(**params)
+ 
+    def test_default_output_unchanged(self):
+        kw = dict(Mw=6.0, grid_size=32, add_decorrelation=True, seed=1)
+        base = generate_synthetic_insar(**kw)
+        comp = generate_synthetic_insar(return_components=True, **kw)
+        assert "cumulative_signals" not in base
+        assert np.array_equal(base["phase_noisy"], comp["phase_noisy"])
+ 
+    def test_default_order_and_keys(self):
+        res = self._run()
+        order = ["atmosphere", "orbital_ramp", "background",
+                 "rupture", "vegetation", "snow"]
+        assert res["noise_order"] == order
+        assert res["metadata"]["noise_order"] == order
+        assert list(res["cumulative_signals"]) == ["clean"] + order
+        assert list(res["isolated_signals"]) == order
+        assert list(res["noise_components"]) == order
+ 
+    def test_first_step_is_clean(self):
+        res = self._run()
+        assert np.array_equal(res["cumulative_signals"]["clean"],
+                              res["phase_wrapped"])
+ 
+    def test_last_step_equals_phase_noisy(self):
+        res = self._run()
+        assert np.array_equal(res["cumulative_signals"]["snow"], res["phase_noisy"])
+ 
+    def test_last_step_equals_phase_noisy_any_order(self):
+        res = self._run(noise_order=["snow", "vegetation", "rupture",
+                                     "background", "orbital_ramp", "atmosphere"])
+        last = list(res["cumulative_signals"].values())[-1]
+        assert np.array_equal(last, res["phase_noisy"])
+ 
+    def test_step_only_changes_where_source_acts(self):
+        res = self._run()
+        c = res["cumulative_signals"]
+        diff = _wrapped_diff(c["vegetation"], c["rupture"])
+        assert diff[:, 30:].max() == 0.0      # outside the vegetation mask
+        assert diff[:, :30].mean() > 0.1      # inside it
+ 
+    def test_isolated_additive_source(self):
+        res = self._run()
+        expected = res["phase_unwrapped"] + res["noise_components"]["atmosphere"]
+        assert np.allclose(_wrapped_diff(res["isolated_signals"]["atmosphere"],
+                                         expected), 0.0, atol=1e-9)
+ 
+    def test_isolated_decorrelation_source(self):
+        res = self._run()
+        iso = res["isolated_signals"]["vegetation"]
+        assert _wrapped_diff(iso, res["phase_wrapped"])[:, 30:].max() < 1e-9
+ 
+    def test_disabled_sources_skipped(self):
+        res = generate_synthetic_insar(Mw=6.0, grid_size=32, add_noise=False,
+                                       return_components=True, seed=1)
+        assert res["noise_order"] == []
+        assert list(res["cumulative_signals"]) == ["clean"]
+ 
+    def test_seed_none_consistent(self):
+        res = generate_synthetic_insar(Mw=6.0, grid_size=32, add_decorrelation=True,
+                                       return_components=True)
+        last = list(res["cumulative_signals"].values())[-1]
+        assert np.array_equal(last, res["phase_noisy"])
+ 
+    @pytest.mark.parametrize("order", [["atmosphere"],
+                                       ["atmosphere", "atmosphere", "orbital_ramp"],
+                                       ["atmosphere", "orbital_ramp", "clouds"]])
+    def test_invalid_order(self, order):
+        with pytest.raises(ValueError):
+            generate_synthetic_insar(Mw=6.0, grid_size=32, add_orbital_ramp=True,
+                                     return_components=True, noise_order=order, seed=1)
